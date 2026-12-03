@@ -189,6 +189,7 @@ final class ClosedCaseMotion {
     }
     func feed(_ rows:[[Double]])->[String:Any]?{
         context.setObject(rows,forKeyedSubscript:"rawRows" as NSString)
+        context.setObject(ClosedCaseTapDetector.standardProfile,forKeyedSubscript:"noisyGyro" as NSString)
         return run("""
         for(const row of rawRows)rawFusion.feed(row);
         ({ready:rawFusion.ready,generation:rawFusion.generation,measured:rawFusion.measured,
@@ -654,6 +655,8 @@ final class ClosedCaseSession: NSObject {
                 let choice=ClosedCaseAirPods.choose(survey,saved:ClosedCaseAirPods.saved)
                 guard case .chosen(let pair)=choice else{self.finished(choice.failure ?? "");return}
                 do{try ClosedCaseAirPods.save(pair)}catch{self.finished("AirPointer couldn’t save which AirPods to use. Connect again.");return}
+                // Anything that isn't a known AirPods Pro gets the standard-AirPods tap profile and gyroscope handling.
+                ClosedCaseTapDetector.standardProfile = ![0x200E,0x2014,0x2024,0x2027].contains(pair.productID)
                 AudioOutputGuard.shared.sessionStarted(target:pair.address)
                 loadClosedCaseCalibration(from:self.calibrationURL,grip:self.gripURL,target:self.target){[weak self] hash,saved,grip in
                     guard let self,self.preparing,self.preparation==token else{return}

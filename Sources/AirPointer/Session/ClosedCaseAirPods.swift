@@ -13,7 +13,7 @@ struct ClosedCaseAirPods:Equatable {
     var productID:UInt16=0
     var title:String{name.localizedCaseInsensitiveContains(model) ? name:"\(name) · \(model)"}
     // Tested with AirPods Pro 3. AirPods Pro 2 share the case the pointer talks to.
-    static let models=["0x2014":"AirPods Pro 2","0x2024":"AirPods Pro 2","0x2027":"AirPods Pro 3"]
+    static let models=["0x2014":"AirPods Pro 2","0x2024":"AirPods Pro 2","0x2027":"AirPods Pro 3","0x2030":"AirPods"]
     static let targetURL=airPointerDataFolder.appendingPathComponent("closed-case-target.txt")
 
     enum Choice:Equatable {
