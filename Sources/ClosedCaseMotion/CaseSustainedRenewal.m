@@ -110,6 +110,10 @@ static const HelperExitInfo *helperExitInfo(int code) {
 }
 
 static BOOL motionOnStdout=NO;
+// The offline self-test feeds simulated AirPods Pro reports (services 11 and 12 only), so it parses them as the Pro layout.
+static int defaultSensorLayout=0;
+// Service 10 only needs stopping once standard AirPods have been seen; the Pro cleanup stays exactly as it was.
+static BOOL standardLayoutSeen=NO;
 // Session stdout is a bounded OS pipe carrying only motion rows.
 #define printf(...) fprintf(motionOnStdout ? stderr : stdout, __VA_ARGS__)
 #define puts(message) fprintf(motionOnStdout ? stderr : stdout,"%s\n",message)
@@ -203,6 +207,8 @@ static uint32_t le32(const uint8_t *b) {return (uint32_t)b[0] | (uint32_t)b[1]<<
 @property NSString *phase;
 @property NSMutableDictionary *lastSamples;
 @property NSUInteger accelReports,gyroReports,accelFresh,gyroFresh;
+// Sensor service layout: 0 unknown, 1 AirPods Pro (11 accelerometer, 12 gyroscope), 2 standard AirPods (10 accelerometer, 11 gyroscope).
+@property int sensorLayout;
 @end
 @implementation ConsoleReader
 - (instancetype)init { if ((self = [super init])) { self.buffer = NSMutableData.data; self.uarpMessages = NSMutableArray.array;self.earbudStateEvents=NSMutableArray.array;self.lastSamples=NSMutableDictionary.dictionary;self.phase=@"open_baseline"; } return self; }
@@ -277,6 +283,18 @@ static uint32_t le32(const uint8_t *b) {return (uint32_t)b[0] | (uint32_t)b[1]<<
                             if([field[@"number"] unsignedIntValue]==1) service=field[@"value"];
                             if([field[@"number"] unsignedIntValue]==3) report=field[@"bytes"];
                         }
+                        // Standard AirPods number their sensors one lower than AirPods Pro: a first report from service 12 means Pro,
+                        // one from service 10 means standard AirPods, whose 10/11 are mapped onto the 11/12 everything else expects.
+                        if(self.sensorLayout==0 && defaultSensorLayout) self.sensorLayout=defaultSensorLayout;
+                        if(report.length==28 && self.sensorLayout==0) {
+                            if([service unsignedIntValue]==12) {self.sensorLayout=1;printf("SENSOR LAYOUT pro (11 accel, 12 gyro)\n");}
+                            else if([service unsignedIntValue]==10) {self.sensorLayout=2;standardLayoutSeen=YES;printf("SENSOR LAYOUT standard (10 accel, 11 gyro)\n");}
+                        }
+                        if(self.sensorLayout==2) {
+                            if([service unsignedIntValue]==11) service=@12;
+                            else if([service unsignedIntValue]==10) service=@11;
+                            else service=@0;
+                        } else if(self.sensorLayout==0) service=@0;
                         if(([service unsignedIntValue]==11 || [service unsignedIntValue]==12) && report.length==28) {
                             const uint8_t *r=report.bytes;uint64_t stamp=le32(r+20) | (uint64_t)le32(r+24)<<32;
                             if(r[0]==1 && stamp>0) {
@@ -403,11 +421,13 @@ static NSString *foldedModelName(NSString *name) {
 }
 static BOOL earbudModelMatches(NSString *name) {
     NSString *folded=foldedModelName(name);
-    return [folded hasPrefix:@"airpods pro"] && ![folded containsString:@"case"];
+    // Any AirPods earbud, Pro or standard, but never the case.
+    return [folded hasPrefix:@"airpods"] && ![folded containsString:@"case"];
 }
 static BOOL chargingCaseModelMatches(NSString *name) {
     NSString *folded=foldedModelName(name);
-    return [folded hasPrefix:@"airpods"] && [folded containsString:@"charging case"];
+    // Standard AirPods cases announce themselves as "Wireless Charging Case", without the AirPods prefix.
+    return ([folded hasPrefix:@"airpods"] && [folded containsString:@"charging case"]) || [folded isEqualToString:@"wireless charging case"];
 }
 // The ordinary link is reopened with a few spaced attempts: a single failed
 // openConnection used to exit and leave a link this helper closed still down.
@@ -601,6 +621,7 @@ static uint16_t nextIdentifier(uint16_t current) {return current==UINT16_MAX ? 1
     } else if(it==4 && self.caseModelSent && !self.caseModelVerified) {
         if((![self.pending isEqual:@"model"] || self.modelSentAfterVersionFrames!=self.caseVersionFrames)) {[self fail:HelperExitUnexpectedReply reason:@"case identity reply did not match the ordered setup query"];return;}
         self.caseIdentity=modelName(body);
+        printf("CASE MODEL NAME \"%s\"\n",self.caseIdentity.UTF8String?:"(nil)");
         if(!chargingCaseModelMatches(self.caseIdentity)) {[self fail:HelperExitWrongCaseModel reason:@"announced endpoint is not the exact case model"];return;}
         self.caseModelVerified=YES;self.pending=nil;self.unconfirmedBytes=self.unconfirmedBytes>=10?self.unconfirmedBytes-10:0;
         self.caseRouteDrained=self.caseVersionReplies==self.caseVersionFrames;
@@ -736,6 +757,7 @@ static void stopSensorsThenRelease(NSOutputStream *output,CaseSnapshot *transfer
     if(accelAttempted || gyroAttempted) {
         *accelStopped=sendPacket(output,sensorSetting(11,0),"known accelSTOP");
         *gyroStopped=sendPacket(output,sensorSetting(12,0),"known gyroSTOP");
+        if(standardLayoutSeen) sendPacket(output,sensorSetting(10,0),"standard accel (10) STOP");
     }
     [transfer beginCleanup:NSProcessInfo.processInfo.systemUptime];
 }
@@ -786,6 +808,7 @@ static int runPointerSession(CBL2CAPChannel *channel, NSURL *directory) {
     if(setup) setup=sendPacket(output,packet(notifications,sizeof(notifications)),"known notifications");
     if(setup) receiveUntilAnswered(reader,input,.5,7,2);
     step("session setup answered");
+    double sensorsStartedAt=0;BOOL standardStartSent=NO;
     BOOL sensorsStarted=NO,accelStarted=NO,gyroStarted=NO,accelAttempted=NO,gyroAttempted=NO,queryPending=NO,stopped=NO,discoverySent=NO,baselineVerified=NO,motionInputVerified=NO;NSUInteger processed=0,responses=0,queries=0,rootStartupQueries=0,rootUnanswered=0;
     CaseSnapshot *transfer=CaseSnapshot.new;transfer.output=output;transfer.targetBound=YES;double nextQuery=0,lastRootQueryAt=0;
     int exitCode=HelperExitOK;NSString *reason=@"deadline";
@@ -797,7 +820,7 @@ static int runPointerSession(CBL2CAPChannel *channel, NSURL *directory) {
     else {
         accelAttempted=YES;accelStarted=sendPacket(output,sensorSetting(11,5000),"known accel");pump(.2);
         gyroAttempted=YES;gyroStarted=sendPacket(output,sensorSetting(12,5000),"known gyro");
-        sensorsStarted=accelStarted && gyroStarted;
+        sensorsStarted=accelStarted && gyroStarted;sensorsStartedAt=NSProcessInfo.processInfo.systemUptime;
         if(!sensorsStarted) {exitCode=HelperExitWriteFailed;reason=@"sensor start write failed";}
     }
     if(exitCode) printf("Session setup ended: %s\n",reason.UTF8String);
@@ -836,6 +859,11 @@ static int runPointerSession(CBL2CAPChannel *channel, NSURL *directory) {
         }
         [reader.uarpMessages removeAllObjects];processed=0;
         now=NSProcessInfo.processInfo.systemUptime;
+        // Standard AirPods keep their accelerometer on service 10. AirPods Pro answer on 12 well within a second,
+        // so service 10 is only asked for when no Pro gyroscope has shown up by then.
+        if(!standardStartSent && reader.sensorLayout!=1 && now-sensorsStartedAt>=1.5) {
+            standardStartSent=YES;sendPacket(output,sensorSetting(10,5000),"standard accel (10)");
+        }
         if(motionInputVerified) {
             BOOL fresh=YES;
             for(NSString *service in @[@"11",@"12"]) {
@@ -1068,7 +1096,8 @@ static void hardeningChecks(void) {
 
     // Firmware ModelName matching: tolerant, but still tells the earbud from the case.
     check(earbudModelMatches(@"AirPods Pro") && earbudModelMatches(@" airpods pro\n") && earbudModelMatches(@"AirPods Pro 3") && earbudModelMatches(@"AIRPODS PRO\0"),@"earbud ModelName match ignores case, padding and a model suffix");
-    check(!earbudModelMatches(@"AirPods Charging Case") && !earbudModelMatches(@"AirPods") && !earbudModelMatches(@"Invalid model response") && !earbudModelMatches(nil),@"earbud match rejects the case, other models and missing names");
+    check(!earbudModelMatches(@"AirPods Charging Case") && earbudModelMatches(@"AirPods") && earbudModelMatches(@"AirPods 4") && !earbudModelMatches(@"Invalid model response") && !earbudModelMatches(nil),@"earbud match accepts standard AirPods but rejects the case, other models and missing names");
+    check(chargingCaseModelMatches(@"Wireless Charging Case") && !chargingCaseModelMatches(@"Wireless Charging Pad"),@"case match accepts the standard AirPods case name");
     check(chargingCaseModelMatches(@"AirPods Charging Case") && chargingCaseModelMatches(@"airpods charging case ") && chargingCaseModelMatches(@"AirPods Pro Charging Case"),@"case ModelName match ignores case and padding");
     check(!chargingCaseModelMatches(@"AirPods Pro") && !chargingCaseModelMatches(@"Charging Case") && !chargingCaseModelMatches(nil),@"case match rejects the earbud name and non-AirPods names");
     CaseSnapshot *root=CaseSnapshot.new;root.targetBound=YES;root.rootModelSent=YES;
@@ -1206,6 +1235,7 @@ static void hardeningChecks(void) {
     check(!writeFailureMeansLinkEnded(0,HelperExitWriteFailed,NO) && !writeFailureMeansLinkEnded(HelperExitLeaseExpired,HelperExitWriteFailed,YES) && !writeFailureMeansLinkEnded(0,HelperExitReplyTimeout,YES),@"other failures and write failures on a live channel keep their codes");
 }
 static int offlineSelfTest(void) {
+    defaultSensorLayout=1;
     sessionChecks();
     hardeningChecks();
     ConsoleReader *sensorReader=ConsoleReader.new;sensorReader.motionStream=tmpfile();check(sensorReader.motionStream!=NULL,@"offline sensor stream opened");testSensorWire(sensorReader,100);

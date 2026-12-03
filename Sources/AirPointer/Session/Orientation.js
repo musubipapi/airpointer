@@ -18,6 +18,9 @@ export function rotation(q){
 // Still stretches measure the gyro's resting offset. The first, before any offset is known, allows a
 // hand-held hold; later ones keep a warm sensor's offset current, so they must be steadier.
 const firstStill={span:1.2,gyro:.8,accel:.03},steadyStill={span:1.8,gyro:.35,accel:.015};
+// Standard AirPods rest at 0.7–1.1°/s of gyroscope noise, so steadyStill never passes and the offset drifts with temperature
+// (a 99 s recording: 0 updates with steadyStill, 37 with this). A 1.2 s mean is still good to about 0.07°/s. Swift sets noisyGyro.
+const noisySteady={span:1.2,gyro:1.4,accel:.025};
 
 export class Orientation {
  // A saved offset barely moves between connections, so it is used in any pose without a wait.
@@ -77,9 +80,10 @@ export class Orientation {
    return true;
   }
   // A steadier stretch moves the offset halfway, at most 0.1°/s, so a slow steady turn can't pass for it.
-  const still=this.still(stamp,vector,g,magnitude,steadyStill);
+  const noisy=globalThis.noisyGyro===true;
+  const still=this.still(stamp,vector,g,magnitude,noisy?noisySteady:steadyStill);
   if(still){
-   const step=still.bias.map((x,i)=>x-this.bias[i]),k=Math.min(.5,.1/Math.max(norm(step),1e-9));
+   const step=still.bias.map((x,i)=>x-this.bias[i]),k=Math.min(.5,(noisy?.2:.1)/Math.max(norm(step),1e-9));
    this.bias=this.bias.map((x,i)=>x+step[i]*k);this.seed={bias:[...this.bias]};this.measured++;
   }
   if(dt<=0)return false;
