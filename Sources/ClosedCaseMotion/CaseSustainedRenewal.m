@@ -405,6 +405,7 @@ static BOOL earbudModelMatches(NSString *name) {
     NSString *folded=foldedModelName(name);
     return [folded hasPrefix:@"airpods pro"] && ![folded containsString:@"case"];
 }
+static const double CaseFirstVersionDelay=1.5;
 static BOOL chargingCaseModelMatches(NSString *name) {
     NSString *folded=foldedModelName(name);
     return [folded hasPrefix:@"airpods"] && [folded containsString:@"charging case"];
@@ -453,7 +454,7 @@ static uint16_t nextIdentifier(uint16_t current) {return current==UINT16_MAX ? 1
 @property double lastSolicitationAt;
 @property NSString *rootIdentity,*caseIdentity,*error,*pending;
 @property int failure; // Exit code paired with the first error; see the table at the top.
-@property double rootModelSince,nextCaseVersionAt,pendingSince;
+@property double rootModelSince,nextCaseVersionAt,pendingSince,caseSeenAt;
 @property double metadataDrainSince,offerWaitSince;
 @property double nextActiveIdentityAt;
 @property NSUInteger identityRefreshReplies;
@@ -634,7 +635,11 @@ static uint16_t nextIdentifier(uint16_t current) {return current==UINT16_MAX ? 1
             else [self setPending:@"model" at:now];
             return;
         }
-        if(!self.caseModelSent && self.caseVersionFrames<2 && now>=self.nextCaseVersionAt) {
+        // AirPods Pro 2 cases often ignore a VERSION request sent the instant the endpoint appears,
+        // so the first one waits a moment for the case to settle.
+        if(self.caseSeenAt<=0) self.caseSeenAt=now;
+        if(!self.caseModelSent && self.caseVersionFrames<2 && now>=self.nextCaseVersionAt &&
+           (self.caseVersionFrames>0 || now-self.caseSeenAt>=CaseFirstVersionDelay)) {
             uint8_t version[]={0,7};if([self sendChild:1 body:packet(version,2)]) self.nextCaseVersionAt=now+8;else [self fail:HelperExitWriteFailed reason:@"case VERSION metadata write or budget failed"];
         }
         return;
@@ -1240,6 +1245,10 @@ static int offlineSelfTest(void) {
     [s handleMessage:testChild(5,200,testOffer(7,35))];
     check(s.offer!=nil && !s.receiptAttempted && ![s canSendChild:0xd body:s.offer],@"preidentity offer cached but cannot be ACKed");
     check(![s canSendChild:3 body:packet(info,4)],@"case Model requires case VERSION");
+    CaseSnapshot *settling=testSession();[settling handleMessage:uarpMessage(0x17,100,packet(announce,2))];
+    [settling tick:50];check(settling.caseVersionFrames==0,@"first case VERSION waits after the case endpoint appears");
+    [settling tick:51.5];check(settling.caseVersionFrames==1,@"first case VERSION goes out once the case has settled");
+    s.caseSeenAt=98;
     [s tick:100];check(!s.pending && s.caseVersionFrames==1,@"initial metadata VERSION has no premature pending deadline");
     [s tick:105.1];check(!s.error && s.caseVersionFrames==1,@"first unanswered metadata survives five seconds without extra send");
     [s handleMessage:testChild(2,201,packet(versionReply,6))];[s tick:100.1];
